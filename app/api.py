@@ -8,6 +8,7 @@ from typing import List, Optional
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 
+from .attribution import Attributor
 from .config import Settings
 from .models import SpanIn
 from .sampler import TailSampler
@@ -25,6 +26,22 @@ class BatchOut(BaseModel):
     evicted: int
     write_failed: int
     results: List[dict]
+
+
+class AttributionGroup(BaseModel):
+    service: str
+    operation: str
+    trace_count: int
+    sample_trace_id: str
+
+
+class AttributionResponse(BaseModel):
+    start_ms: int
+    end_ms: int
+    generated_at_ms: Optional[int]
+    trace_count: int
+    group_count: int
+    groups: List[AttributionGroup]
 
 
 def _http_status(result: dict) -> int:
@@ -46,6 +63,14 @@ def create_app(
     settings = settings or Settings.from_env()
     store = store or ArchiveStore(settings.db_path)
     sampler = sampler or TailSampler(store, settings)
+
+    # Reuse per-trace attributions across window queries until the trace
+    # gains new archived segments.
+    attributor = getattr(sampler, "attributor", None)
+    if attributor is None:
+        attributor = Attributor(store)
+        sampler.add_archive_listener(attributor)
+        sampler.attributor = attributor
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -70,6 +95,7 @@ def create_app(
     app.state.settings = settings
     app.state.store = store
     app.state.sampler = sampler
+    app.state.attributor = attributor
 
     @app.get("/healthz")
     def healthz() -> dict:
@@ -77,7 +103,9 @@ def create_app(
 
     @app.get("/stats")
     def stats() -> dict:
-        return sampler.stats()
+        body = sampler.stats()
+        body["attribution_cache"] = attributor.cache_stats()
+        return body
 
     @app.post("/spans", status_code=status.HTTP_200_OK)
     def ingest_span(span: SpanIn, response: Response) -> dict:
@@ -118,5 +146,35 @@ def create_app(
     @app.get("/traces")
     def recent_traces(limit: int = Query(default=50, ge=1, le=500)) -> dict:
         return {"traces": store.recent_traces(limit)}
+
+    @app.get(
+        "/attributions",
+        response_model=AttributionResponse,
+        summary="Attribute gateway 5xx traces in a time window",
+    )
+    def attribute_window(
+        start_ms: int = Query(
+            ...,
+            ge=0,
+            description="Window start, epoch ms; gateway root spans starting "
+            "at this instant are included.",
+        ),
+        end_ms: int = Query(
+            ...,
+            ge=0,
+            description="Window end, epoch ms (inclusive).",
+        ),
+    ) -> AttributionResponse:
+        if end_ms < start_ms:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "message": "end_ms must be greater than or equal to start_ms",
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                },
+            )
+        result = attributor.attribute_window(start_ms, end_ms)
+        return AttributionResponse(**result)
 
     return app

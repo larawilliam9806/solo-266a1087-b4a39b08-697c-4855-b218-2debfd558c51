@@ -10,11 +10,12 @@ lets the reporter retry inside the reporting window.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
 import threading
-from typing import Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence
 
 from .models import SpanIn
 
@@ -47,6 +48,12 @@ CREATE TABLE IF NOT EXISTS spans (
 
 CREATE INDEX IF NOT EXISTS idx_spans_parent
     ON spans (trace_id, parent_span_id);
+
+-- Gateway root spans are the entry point of attribution queries; the partial
+-- index keeps the time-window lookup small even on long-lived archives.
+CREATE INDEX IF NOT EXISTS idx_spans_gateway_roots
+    ON spans (request_start_ms, trace_id, span_id)
+    WHERE parent_span_id IS NULL AND service = 'gateway';
 """
 
 
@@ -285,3 +292,104 @@ class ArchiveStore:
             f"SELECT trace_id FROM traces WHERE trace_id IN ({marks})", ids
         ).fetchall()
         return [r[0] for r in rows]
+
+    # -- snapshot reads ------------------------------------------------------
+    @contextlib.contextmanager
+    def snapshot(self) -> "SnapshotReader":
+        """Open a read-only view pinned to one committed point in time.
+
+        The connection takes its WAL snapshot on the first read, so every
+        query through it sees the same set of committed rows (including
+        rows of pre-existing archives).  Writes committed while the
+        snapshot is open keep succeeding and stay invisible to it.
+        """
+        uri = f"file:{os.path.abspath(self.db_path)}?mode=ro"
+        conn = sqlite3.connect(
+            uri, uri=True, timeout=30.0, isolation_level=None
+        )
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=30000")
+            # In autocommit mode every SELECT would open and immediately
+            # close its own read transaction, so later statements could
+            # observe rows committed after the query started.  One
+            # explicit read-only transaction pins a single WAL snapshot.
+            conn.execute("BEGIN")
+            # BEGIN alone does not acquire the WAL snapshot; the first
+            # read does.  Touch the database now so the snapshot is taken
+            # at the moment reading starts, before any query logic runs.
+            conn.execute("SELECT 1 FROM traces LIMIT 1").fetchone()
+            yield SnapshotReader(conn)
+        finally:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            conn.close()
+
+
+class SnapshotReader:
+    """Read-only access to the archive as of one fixed WAL snapshot."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def error_gateway_roots(
+        self, start_ms: int, end_ms: int
+    ) -> Dict[str, List[str]]:
+        """Return ``{trace_id: [root span ids]}`` for gateway 5xx roots.
+
+        A root span has no parent span id and belongs to ``gateway``.
+        Only error roots count: a 5xx status flips the error flag at
+        ingestion, so this matches the gateway-5xx starting set.  The
+        window is the closed interval ``[start_ms, end_ms]`` and is
+        matched on the root span's own ``request_start_ms``.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT trace_id, span_id FROM spans
+            WHERE parent_span_id IS NULL
+              AND service = 'gateway'
+              AND error = 1
+              AND request_start_ms BETWEEN ? AND ?
+            ORDER BY trace_id, span_id
+            """,
+            (start_ms, end_ms),
+        ).fetchall()
+        roots: Dict[str, List[str]] = {}
+        for trace_id, span_id in rows:
+            roots.setdefault(trace_id, []).append(span_id)
+        return roots
+
+    def spans_by_trace(self, trace_id: str) -> List[dict]:
+        rows = self._conn.execute(
+            """
+            SELECT span_id, parent_span_id, service, name, error
+            FROM spans WHERE trace_id = ?
+            """,
+            (trace_id,),
+        ).fetchall()
+        return [
+            {
+                "span_id": r[0],
+                "parent_span_id": r[1],
+                "service": r[2],
+                "name": r[3],
+                "error": bool(r[4]),
+            }
+            for r in rows
+        ]
+
+    def trace_span_counts(
+        self, trace_ids: Iterable[str]
+    ) -> Dict[str, int]:
+        ids = list(trace_ids)
+        if not ids:
+            return {}
+        marks = ",".join("?" * len(ids))
+        rows = self._conn.execute(
+            f"SELECT trace_id, span_count FROM traces "
+            f"WHERE trace_id IN ({marks})",
+            ids,
+        ).fetchall()
+        return {r[0]: int(r[1]) for r in rows}

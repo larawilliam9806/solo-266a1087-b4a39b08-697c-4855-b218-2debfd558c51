@@ -55,6 +55,15 @@ class TailSampler:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.last_error: Optional[str] = None
+        # Optional attribution cache; notified only when a flush really
+        # inserts new segments (duplicate reports change nothing).
+        self._archive_listeners: list = []
+        # Attributor instance, if wired up by the API layer.
+        self.attributor = None
+
+    def add_archive_listener(self, listener) -> None:
+        """Register ``listener.trace_archived(trace_id, inserted)``."""
+        self._archive_listeners.append(listener)
 
     # -- lifecycle -----------------------------------------------------------
     def start(self) -> None:
@@ -237,6 +246,16 @@ class TailSampler:
                         "spans_inserted": inserted,
                         "dropped": trace.dropped,
                     }
+                    if inserted > 0:
+                        # New segments joined the archive: any cached
+                        # attribution for this trace is stale.  Re-reports
+                        # of spans already stored insert nothing and leave
+                        # the cached result valid.
+                        for listener in self._archive_listeners:
+                            try:
+                                listener.trace_archived(trace_id, inserted)
+                            except Exception as exc:  # cache hooks must not break ingest
+                                self.last_error = f"listener: {exc!r}"
                     if not trace.staged:
                         return last
                     continue  # spans arrived during the write

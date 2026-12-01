@@ -15,7 +15,7 @@ docker compose up --build
 
 ```bash
 python3 -m pip install -r requirements-dev.txt
-python3 -m pytest -q            # 31 个测试
+python3 -m pytest -q            # 56 个测试
 TAIL_DB_PATH=./data/traces.db python3 -m app
 ```
 
@@ -79,6 +79,57 @@ curl localhost:8000/traces/4bf92f3577b34da6
 其他端点：`GET /traces?limit=50`（最近的归档）、`GET /stats`（暂存/淘汰状态）、
 `GET /healthz`。
 
+## 5xx 归因
+
+一段时间内网关集中报 5xx 时，用调用方指定的起止时间归因：
+
+```bash
+curl "localhost:8000/attributions?start_ms=1796098100000&end_ms=1796098400000"
+```
+
+```json
+{
+  "start_ms": 1796098100000,
+  "end_ms": 1796098400000,
+  "generated_at_ms": 1796098401337,
+  "trace_count": 3,
+  "group_count": 2,
+  "groups": [
+    {
+      "service": "payment",
+      "operation": "charge",
+      "trace_count": 2,
+      "sample_trace_id": "trace-001"
+    },
+    {
+      "service": "auth",
+      "operation": "deny",
+      "trace_count": 1,
+      "sample_trace_id": "trace-003"
+    }
+  ]
+}
+```
+
+* **起点**：时段内（闭区间，按根 span 自己的 `request_start_ms`）开始的
+  网关根 span——`service` 为 `gateway` 且没有 `parent_span_id`，并且带错误
+  （`status_code >= 500` 在入库时已自动置 `error`）。
+* **游走**：从根 span 出发只沿**报错的子 span** 向下找，遇到没有报错子
+  span 的末端，按末端的 `service` + 操作名（`name`）分组。健康边之后的
+  报错不会被归因到。
+* **计数**：`trace_count` 是落入该组的不同链路数；同一条链路在一个组内
+  只算一次（即使有多个网关根或错误树分叉），但可以同时出现在多个组。
+* **回查**：每组带一个 `sample_trace_id`，可用 `GET /traces/{trace_id}`
+  直接回查这条链路。
+* **读一致性**：每次查询用独立只读连接开一个 WAL 只读事务，答案以**开始
+  读库时已提交的归档**为准，包含进程重启前的旧库记录；查询期间新片段照常
+  归档，但只属于下一次查询。
+* **复用**：已归因且没有新片段入档的链路直接复用上次结果（LRU 缓存，
+  `GET /stats` 的 `attribution_cache` 可看命中情况）。补报插入新片段会
+  立即失效该链路的缓存；即使通知丢失，`span_count` 签名不一致也会触发
+  重算，所以下次查询一定按新的归属返回。
+
+
 ## 行为约定
 
 | 关注点 | 行为 |
@@ -118,4 +169,5 @@ python3 -m pytest -q
 
 覆盖：乱序到达、期限按片段各自计算、补报并入原档、双重去重、容量淘汰与
 `dropped` 标记、错误链路不被淘汰、写失败保留暂存并可选重报/后台重试、
-写盘期间其他链路继续暂存、写盘中新片段不丢、进程重启后继续并入原档。
+写盘期间其他链路继续暂存、写盘中新片段不丢、进程重启后继续并入原档；
+归因的窗口选择、只走报错边、分组与去重、缓存复用与补报失效、快照隔离。
