@@ -1,0 +1,14 @@
+[project]
+name = "trace-tail-sampler"
+version = "1.0.0"
+description = "Single-process FastAPI tail sampler for gateway 5xx traces"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = [
+    # starlette's TestClient re-exports httpx; the warning is not ours.
+    "ignore::DeprecationWarning",
+]

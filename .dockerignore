@@ -1,0 +1,8 @@
+.git
+__pycache__
+*.py[cod]
+.pytest_cache
+tests
+data
+.venv
+README.md
